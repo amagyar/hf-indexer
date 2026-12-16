@@ -110,6 +110,31 @@ class BuildParquetHasWeightsTest(unittest.TestCase):
         self.assertIsNone(values["org/legacy-null"], "un-swept must be null, not false")
 
 
+
+class PagesDownloadCredentialsTest(unittest.TestCase):
+    """HF_TOKEN must only go to the HF API, never to the public Pages site."""
+
+    def test_pages_download_sends_no_authorization(self):
+        seen = {}
+
+        def fake_get(url, **kwargs):
+            seen.update(kwargs)
+            return object()
+
+        orig_get, orig_env = fu.requests.get, os.environ.get("HF_TOKEN")
+        fu.requests.get = fake_get
+        os.environ["HF_TOKEN"] = "hf_secret_for_test"
+        try:
+            fu._http_get("https://example.github.io/repo/models-000.jsonl.gz")
+        finally:
+            fu.requests.get = orig_get
+            if orig_env is None:
+                os.environ.pop("HF_TOKEN", None)
+            else:
+                os.environ["HF_TOKEN"] = orig_env
+        self.assertNotIn("Authorization", seen.get("headers") or {})
+        self.assertNotIn("hf_secret_for_test", repr(seen))
+
 if __name__ == "__main__":
     unittest.main()
 

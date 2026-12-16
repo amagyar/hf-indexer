@@ -327,16 +327,14 @@ def _http_get(url: str, timeout: int = 60) -> requests.Response:
     idempotent and nothing is written until every shard has loaded. HTTP
     statuses are NOT retried - 404 is a load-bearing signal (bootstrap /
     legacy-migration detection) and is handled by the callers.
+
+    No credentials are sent: the Pages site is public, and HF_TOKEN belongs
+    only to requests to the Hugging Face API (see `_hf_get`).
     """
-    headers = {}
-    token = os.environ.get("HF_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
     backoff = INITIAL_BACKOFF_SECONDS
     for attempt in range(MAX_RETRIES):
         try:
-            return requests.get(url, params={"t": int(time.time())},
-                                headers=headers, timeout=timeout)
+            return requests.get(url, params={"t": int(time.time())}, timeout=timeout)
         except requests.RequestException as exc:
             if attempt == MAX_RETRIES - 1:
                 raise
