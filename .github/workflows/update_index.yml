@@ -10,9 +10,14 @@ on:
       backfill_limit:
         description: 'Max models to backfill this run (0 = incremental-only)'
         required: false
-        default: '150000'
+        default: '250000'
       no_backfill:
         description: 'Skip backfill pass entirely'
+        type: boolean
+        required: false
+        default: false
+      bootstrap:
+        description: 'Allow starting from an EMPTY catalog (first run only; overwrites gh-pages)'
         type: boolean
         required: false
         default: false
@@ -62,11 +67,14 @@ jobs:
         id: flags
         run: |
           # Manual dispatch inputs override defaults; scheduled runs use defaults.
-          LIMIT="${{ github.event.inputs.backfill_limit || '150000' }}"
+          LIMIT="${{ github.event.inputs.backfill_limit || '250000' }}"
           NO_BACKFILL="${{ github.event.inputs.no_backfill }}"
           ARGS="--limit ${LIMIT}"
           if [ "${NO_BACKFILL}" = "true" ]; then
             ARGS="${ARGS} --no-backfill"
+          fi
+          if [ "${{ github.event.inputs.bootstrap }}" = "true" ]; then
+            ARGS="${ARGS} --bootstrap"
           fi
           echo "args=${ARGS}" >> "$GITHUB_OUTPUT"
           echo "Fetch flags: ${ARGS}"

@@ -718,11 +718,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                      help=f"Max models to fetch in the backfill/sweep pass this run (default {DEFAULT_BACKFILL_LIMIT}).")
     run.add_argument("--no-backfill", action="store_true",
                      help="Skip the backfill/sweep pass (incremental updates only).")
+    run.add_argument("--bootstrap", action="store_true",
+                     help="Allow starting from an empty catalog when no remote state "
+                          "is found. Without it, missing remote state aborts the run so "
+                          "a Pages outage can never overwrite the published catalog.")
     args = parser.parse_args(argv)
 
     base_url = resolve_base_url(args)
 
     state = load_remote_state(base_url)
+    if not state and not args.bootstrap:
+        # A 404 on every state file usually means Pages is down or disabled
+        # (e.g. after a repo delete/restore), not a first run. Bootstrapping
+        # here would force-push a tiny catalog over the real one.
+        LOG.error("No remote state found at %s. Refusing to bootstrap from empty "
+                  "state; check that GitHub Pages is serving the gh-pages branch, "
+                  "or pass --bootstrap for a genuine first run.", base_url)
+        return 2
     backfill = load_remote_backfill(base_url)
 
     # --- Incremental pass (newest -> watermark) ---
