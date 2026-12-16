@@ -112,3 +112,66 @@ class BuildParquetHasWeightsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ComputeRunLimitTest(unittest.TestCase):
+    """Scheduled runs scale the sweep by time since the last run."""
+
+    from datetime import datetime as _dt, timezone as _tz
+    NOW = _dt(2026, 12, 16, 12, 0, tzinfo=_tz.utc)
+
+    def limit(self, last_run_at, per_hour=83334):
+        return fu.compute_run_limit(250_000, per_hour, 1_000_000, last_run_at, self.NOW)
+
+    def test_normal_three_hour_gap_uses_base(self):
+        self.assertEqual(self.limit("2026-12-16T09:00:00Z"), 250_002)
+
+    def test_twelve_hour_gap_catches_up(self):
+        self.assertEqual(self.limit("2026-12-16T00:00:00Z"), 1_000_000)
+
+    def test_huge_gap_is_capped(self):
+        self.assertEqual(self.limit("2026-12-01T00:00:00Z"), 1_000_000)
+
+    def test_short_gap_never_goes_below_base(self):
+        self.assertEqual(self.limit("2026-12-16T11:30:00Z"), 250_000)
+
+    def test_unknown_or_future_last_run_uses_base(self):
+        self.assertEqual(self.limit(None), 250_000)
+        self.assertEqual(self.limit("garbage"), 250_000)
+        self.assertEqual(self.limit("2026-12-17T00:00:00Z"), 250_000)
+
+    def test_scaling_off_uses_base(self):
+        self.assertEqual(self.limit("2026-12-16T00:00:00Z", per_hour=0), 250_000)
+
+
+class SweepRateLimitTest(unittest.TestCase):
+    """Rate-limit exhaustion mid-pass keeps progress instead of failing the run."""
+
+    def setUp(self):
+        self._orig = fu.fetch_hf_page
+
+    def tearDown(self):
+        fu.fetch_hf_page = self._orig
+
+    def test_partial_progress_is_kept(self):
+        calls = []
+
+        def fake(cursor=None):
+            calls.append(cursor)
+            if len(calls) == 1:
+                return [{"id": "a/1"}, {"id": "a/2"}], "c1"
+            raise fu.RateLimitExhausted("429")
+
+        fu.fetch_hf_page = fake
+        models, cursor, exhausted = fu.backfill_or_sweep_pass("c0", 10_000, sweeping=True)
+        self.assertEqual(len(models), 2)
+        self.assertEqual(cursor, "c1")  # resume where the failed page would start
+        self.assertFalse(exhausted)
+
+    def test_failure_with_no_progress_still_raises(self):
+        def fake(cursor=None):
+            raise fu.RateLimitExhausted("429")
+
+        fu.fetch_hf_page = fake
+        with self.assertRaises(fu.RateLimitExhausted):
+            fu.backfill_or_sweep_pass("c0", 10_000)

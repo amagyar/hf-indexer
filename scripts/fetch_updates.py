@@ -16,8 +16,13 @@ Two passes run each invocation:
    - When the API returns no next cursor, backfill is marked **complete** and the
      cursor resets to newest - the pass then keeps cycling through the catalog as
      a **metrics sweep**, refreshing `downloads`/`likes` (which drift continuously
-     and are independent of `lastModified`). At `--limit 50000`/hour over ~1M
-     models, every record's counters refresh roughly once per day.
+     and are independent of `lastModified`).
+
+   With `--limit-per-hour`, the pass size scales with the time since the last
+   run (`last_run_at` in `backfill_state.json`), bounded below by `--limit` and
+   above by `--max-limit`. GitHub's cron is best-effort and silently drops
+   runs; scaling makes the next run cover the gap so the sweep rate per day
+   stays steady regardless of how many runs actually fire.
 
 The state is sharded across `models-000.jsonl.gz` .. `models-007.jsonl.gz` in
 `backfill_state.json`'s directory so each published file stays under GitHub
@@ -54,6 +59,7 @@ LOG = logging.getLogger("fetch_updates")
 HF_API = "https://huggingface.co/api/models"
 PAGE_SIZE = 1000  # models per API request page
 DEFAULT_BACKFILL_LIMIT = 50_000
+DEFAULT_MAX_LIMIT = 1_000_000
 
 # Where state is served from. Override with --pages-base or --pages-url.
 DEFAULT_PAGES_BASE_TEMPLATE = "https://{owner}.github.io/{repo}"
@@ -397,16 +403,17 @@ def load_remote_backfill(base_url: str) -> Dict[str, Any]:
     resp = _http_get(url)
     if resp.status_code == 404:
         LOG.warning("No remote backfill state - starting fresh.")
-        return {"cursor": None, "complete": False}
+        return {"cursor": None, "complete": False, "last_run_at": None}
     resp.raise_for_status()
     try:
         data = resp.json()
     except ValueError:
         LOG.warning("Malformed backfill_state.json - starting fresh.")
-        return {"cursor": None, "complete": False}
+        return {"cursor": None, "complete": False, "last_run_at": None}
     return {
         "cursor": data.get("cursor"),
         "complete": bool(data.get("complete", False)),
+        "last_run_at": data.get("last_run_at"),
     }
 
 
@@ -602,6 +609,29 @@ def compute_watermark(state: Dict[str, Dict[str, Any]]) -> Optional[datetime]:
 
 
 # ---------------------------------------------------------------------------
+# Run sizing
+# ---------------------------------------------------------------------------
+
+
+def compute_run_limit(base_limit: int, per_hour: int, max_limit: int,
+                      last_run_at: Optional[str], now: datetime) -> int:
+    """Size this run's backfill/sweep pass by the time since the last run.
+
+    Returns `per_hour * hours_since_last_run`, clamped to [base_limit, max_limit].
+    Falls back to `base_limit` when scaling is off (`per_hour <= 0`) or the last
+    run time is unknown (first run, legacy state) or in the future (clock skew).
+    """
+    if per_hour <= 0:
+        return base_limit
+    last = _parse_iso(last_run_at)
+    if last is None or last > now:
+        return base_limit
+    hours = (now - last).total_seconds() / 3600.0
+    scaled = int(per_hour * hours)
+    return max(base_limit, min(scaled, max(max_limit, base_limit)))
+
+
+# ---------------------------------------------------------------------------
 # Passes
 # ---------------------------------------------------------------------------
 
@@ -660,7 +690,17 @@ def backfill_or_sweep_pass(start_cursor: Optional[str], batch_limit: int,
     collected: List[Dict[str, Any]] = []
     cursor = start_cursor
     while len(collected) < batch_limit:
-        models, next_cursor = fetch_hf_page(cursor)
+        try:
+            models, next_cursor = fetch_hf_page(cursor)
+        except RateLimitExhausted:
+            if not collected:
+                raise
+            # Keep what we have: publish it and resume from this cursor next run
+            # rather than failing the whole run and losing the progress.
+            LOG.warning("%s pass stopped early by HF rate limiting after %d "
+                        "model(s); resuming from here next run.",
+                        "Sweep" if sweeping else "Backfill", len(collected))
+            return collected, cursor, False
         if not models:
             return collected, None, True  # exhausted
         collected.extend(models)
@@ -715,7 +755,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     run = parser.add_argument_group("run control")
     run.add_argument("--limit", type=int, default=DEFAULT_BACKFILL_LIMIT,
-                     help=f"Max models to fetch in the backfill/sweep pass this run (default {DEFAULT_BACKFILL_LIMIT}).")
+                     help=f"Max models to fetch in the backfill/sweep pass this run (default {DEFAULT_BACKFILL_LIMIT}). "
+                          "With --limit-per-hour this is the minimum.")
+    run.add_argument("--limit-per-hour", type=int, default=0,
+                     help="Scale the pass to this many models per hour since the last run "
+                          "(0 = off; use --limit as-is).")
+    run.add_argument("--max-limit", type=int, default=DEFAULT_MAX_LIMIT,
+                     help=f"Upper bound for the scaled pass size (default {DEFAULT_MAX_LIMIT}).")
     run.add_argument("--no-backfill", action="store_true",
                      help="Skip the backfill/sweep pass (incremental updates only).")
     run.add_argument("--bootstrap", action="store_true",
@@ -747,10 +793,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     # counters (metrics sweep). The pass always runs unless --no-backfill.
     resume_cursor = backfill.get("cursor")
     complete = bool(backfill.get("complete", False))
+    now = datetime.now(timezone.utc)
+    run_limit = compute_run_limit(args.limit, args.limit_per_hour, args.max_limit,
+                                  backfill.get("last_run_at"), now)
+    if args.limit_per_hour > 0:
+        LOG.info("Run sizing: last run at %s -> pass limit %d (min %d, max %d, %d/h).",
+                 backfill.get("last_run_at") or "unknown", run_limit,
+                 args.limit, args.max_limit, args.limit_per_hour)
     sweep_models: List[Dict[str, Any]] = []
     if not args.no_backfill:
         sweep_models, resume_cursor, exhausted = backfill_or_sweep_pass(
-            resume_cursor, args.limit, sweeping=complete
+            resume_cursor, run_limit, sweeping=complete
         )
         if exhausted:
             # Reached the oldest model. Mark backfill complete (idempotent) and
@@ -760,7 +813,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             resume_cursor = None
 
     # --- Merge into state (stamp all refreshed records with the run timestamp) ---
-    run_ts = _iso_z(datetime.now(timezone.utc))
+    run_ts = _iso_z(now)
     merged = 0
     for model in [*new_models, *sweep_models]:
         record = model_to_record(model, captured_at=run_ts)
@@ -771,7 +824,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     LOG.info("Merged %d record(s). Total state size: %d.", merged, len(state))
     write_local_state(state, args.output)
-    write_local_backfill({"cursor": resume_cursor, "complete": complete}, args.backfill_output)
+    write_local_backfill({"cursor": resume_cursor, "complete": complete,
+                          "last_run_at": run_ts}, args.backfill_output)
     if complete:
         LOG.info("Backfill complete. Running continuous metrics sweep "
                  "(cursor cycles through the catalog to refresh downloads/likes).")

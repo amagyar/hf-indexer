@@ -2,9 +2,10 @@ name: Update HF Model Index
 
 on:
   schedule:
-    # Run every 3 hours (GitHub cron is best-effort; missed runs self-heal
-    # via the incremental watermark + backfill cursor).
-    - cron: '0 */3 * * *'
+    # Every 3 hours at :23. GitHub cron is best-effort and drops the most runs
+    # at the top of the hour, so stay off :00. Dropped runs are made up by the
+    # next one: scheduled runs size the sweep by time since the last run.
+    - cron: '23 */3 * * *'
   workflow_dispatch:
     inputs:
       backfill_limit:
@@ -66,10 +67,15 @@ jobs:
       - name: Resolve backfill flags
         id: flags
         run: |
-          # Manual dispatch inputs override defaults; scheduled runs use defaults.
+          # Manual dispatch inputs override defaults and fetch exactly LIMIT.
+          # Scheduled runs fetch ~83k/hour since the last run (250k per normal
+          # 3h run), at least 250k and at most 1M, so dropped runs catch up.
           LIMIT="${{ github.event.inputs.backfill_limit || '250000' }}"
           NO_BACKFILL="${{ github.event.inputs.no_backfill }}"
           ARGS="--limit ${LIMIT}"
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            ARGS="${ARGS} --limit-per-hour 83334 --max-limit 1000000"
+          fi
           if [ "${NO_BACKFILL}" = "true" ]; then
             ARGS="${ARGS} --no-backfill"
           fi
