@@ -115,7 +115,7 @@ Static HTML/JS, no framework. `app.js`:
 - Export: re-runs the active query with a 100k-row cap (independent of the
   500-row render limit) and downloads it as CSV or JSON built client-side.
 
-### 4. CI — `.github/workflows/update_index.yml`
+### 4. CI — `.github/workflows/update-index.yml`
 
 Every-3-hours `cron: '0 */3 * * *'` plus `workflow_dispatch`. Checks out `main`, installs
 deps, runs fetch → build → size guard → deploy. The size guard fails the job if
