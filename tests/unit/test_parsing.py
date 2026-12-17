@@ -200,3 +200,40 @@ class SweepRateLimitTest(unittest.TestCase):
         fu.fetch_hf_page = fake
         with self.assertRaises(fu.RateLimitExhausted):
             fu.backfill_or_sweep_pass("c0", 10_000)
+
+    def test_streaming_on_page_does_not_buffer_and_keeps_partial_progress(self):
+        calls = []
+        seen = []
+
+        def fake(cursor=None):
+            calls.append(cursor)
+            if len(calls) == 1:
+                return [{"id": "a/1"}, {"id": "a/2"}], "c1"
+            raise fu.RateLimitExhausted("429")
+
+        fu.fetch_hf_page = fake
+        models, cursor, exhausted = fu.backfill_or_sweep_pass(
+            "c0", 10_000, sweeping=True, on_page=lambda page: seen.extend(page)
+        )
+        self.assertEqual(models, [])
+        self.assertEqual([m["id"] for m in seen], ["a/1", "a/2"])
+        self.assertEqual(cursor, "c1")
+        self.assertFalse(exhausted)
+
+    def test_streaming_incremental_pass_stops_at_watermark(self):
+        from datetime import datetime, timezone
+
+        pages = [
+            ([{"id": "a/new", "lastModified": "2026-12-17T12:00:00Z"},
+              {"id": "a/old", "lastModified": "2026-12-17T10:00:00Z"}], "c1"),
+        ]
+        seen = []
+
+        def fake(cursor=None):
+            return pages.pop(0)
+
+        fu.fetch_hf_page = fake
+        wm = datetime(2026, 12, 17, 11, 0, tzinfo=timezone.utc)
+        returned = fu.incremental_pass(wm, on_page=lambda page: seen.extend(page))
+        self.assertEqual(returned, [])
+        self.assertEqual([m["id"] for m in seen], ["a/new"])

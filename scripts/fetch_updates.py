@@ -50,7 +50,7 @@ import tempfile
 import time
 import zlib
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import requests
 
@@ -634,34 +634,54 @@ def compute_run_limit(base_limit: int, per_hour: int, max_limit: int,
 # ---------------------------------------------------------------------------
 
 
-def incremental_pass(watermark: Optional[datetime]) -> List[Dict[str, Any]]:
-    """Fetch new/updated models from newest, stopping at the watermark."""
+def incremental_pass(
+    watermark: Optional[datetime],
+    on_page: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch new/updated models from newest, stopping at the watermark.
+
+    When `on_page` is supplied, each page of new models is handed to `on_page`
+    immediately instead of buffering raw API payloads in memory, and an empty
+    list is returned.
+    """
     if watermark is None:
         LOG.info("Incremental pass skipped (no watermark / empty state).")
         return []
     LOG.info("Incremental pass: fetching models modified after %s", watermark)
     collected: List[Dict[str, Any]] = []
+    count = 0
     cursor: Optional[str] = None
     while True:
         models, next_cursor = fetch_hf_page(cursor)
         if not models:
             break
+        page_new: List[Dict[str, Any]] = []
         stop = False
         for m in models:
             modified = _parse_iso(m.get("lastModified"))
             if modified is not None and modified <= watermark:
                 stop = True
                 break
-            collected.append(m)
+            page_new.append(m)
+        if page_new:
+            if on_page is not None:
+                on_page(page_new)
+            else:
+                collected.extend(page_new)
+            count += len(page_new)
         if stop or not next_cursor:
             break
         cursor = next_cursor
-    LOG.info("Incremental pass collected %d new/updated model(s).", len(collected))
+    LOG.info("Incremental pass collected %d new/updated model(s).", count)
     return collected
 
 
-def backfill_or_sweep_pass(start_cursor: Optional[str], batch_limit: int,
-                           sweeping: bool = False) -> Tuple[List[Dict[str, Any]], Optional[str], bool]:
+def backfill_or_sweep_pass(
+    start_cursor: Optional[str],
+    batch_limit: int,
+    sweeping: bool = False,
+    on_page: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[str], bool]:
     """Fetch up to `batch_limit` models from the Hub, resuming from `start_cursor`.
 
     This single pass serves two purposes over the life of the index:
@@ -671,42 +691,57 @@ def backfill_or_sweep_pass(start_cursor: Optional[str], batch_limit: int,
         already-known models to refresh `downloads`/`likes`, which drift
         continuously and are NOT tied to `lastModified`.
 
+    When `on_page` is supplied, each fetched page is handed to `on_page`
+    immediately instead of buffering raw API payloads in memory (which can hold
+    hundreds of thousands of full `cardData`/`safetensors`/`gguf` dicts
+    alongside the 3.5M-record `state` dict), and `models` in the return tuple
+    is an empty list.
+
     Returns (models, resume_cursor, exhausted):
       - resume_cursor: cursor to persist for the next run (None if exhausted).
       - exhausted: True if the API returned no next page (reached the oldest
         model). The caller resets the cursor to None so the next run restarts
         from newest - completing one backfill, or starting a new sweep cycle.
     """
+    label = "Sweep" if sweeping else "Backfill"
     if batch_limit <= 0:
-        LOG.info("%s pass disabled (batch_limit <= 0).",
-                 "Sweep" if sweeping else "Backfill")
+        LOG.info("%s pass disabled (batch_limit <= 0).", label)
         return [], start_cursor, False
     LOG.info("%s pass: resuming from cursor=%s, batch_limit=%d",
-             "Sweep" if sweeping else "Backfill",
-             "set" if start_cursor else "newest", batch_limit)
+             label, "set" if start_cursor else "newest", batch_limit)
 
     collected: List[Dict[str, Any]] = []
+    count = 0
+    next_progress_log = 50_000
     cursor = start_cursor
-    while len(collected) < batch_limit:
+    while count < batch_limit:
         try:
             models, next_cursor = fetch_hf_page(cursor)
         except RateLimitExhausted:
-            if not collected:
+            if count == 0:
                 raise
             # Keep what we have: publish it and resume from this cursor next run
             # rather than failing the whole run and losing the progress.
             LOG.warning("%s pass stopped early by HF rate limiting after %d "
                         "model(s); resuming from here next run.",
-                        "Sweep" if sweeping else "Backfill", len(collected))
+                        label, count)
             return collected, cursor, False
         if not models:
+            LOG.info("%s pass exhausted catalog after %d model(s).", label, count)
             return collected, None, True  # exhausted
-        collected.extend(models)
+        if on_page is not None:
+            on_page(models)
+        else:
+            collected.extend(models)
+        count += len(models)
+        if count >= next_progress_log and count < batch_limit:
+            LOG.info("%s pass progress: %d / %d model(s).", label, count, batch_limit)
+            next_progress_log = ((count // 50_000) + 1) * 50_000
         if not next_cursor:
+            LOG.info("%s pass exhausted catalog after %d model(s).", label, count)
             return collected, None, True  # exhausted - no more pages
         cursor = next_cursor
-    LOG.info("%s pass collected %d model(s); resume cursor set.",
-             "Sweep" if sweeping else "Backfill", len(collected))
+    LOG.info("%s pass collected %d model(s); resume cursor set.", label, count)
     return collected, cursor, False
 
 
@@ -781,9 +816,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     backfill = load_remote_backfill(base_url)
 
+    # Stream-merge each API page directly into `state` as it arrives so raw
+    # HF payloads (`cardData`, `safetensors`, `gguf`) are freed per page rather
+    # than buffered across hundreds of thousands of models alongside `state`.
+    now = datetime.now(timezone.utc)
+    run_ts = _iso_z(now)
+    merged = 0
+
+    def _merge_page(models: List[Dict[str, Any]]) -> None:
+        nonlocal merged
+        for model in models:
+            record = model_to_record(model, captured_at=run_ts)
+            if not record["id"]:
+                continue
+            state[record["id"]] = record
+            merged += 1
+
     # --- Incremental pass (newest -> watermark) ---
     watermark = compute_watermark(state)
-    new_models = incremental_pass(watermark)
+    incremental_pass(watermark, on_page=_merge_page)
 
     # --- Backfill / metrics-sweep pass (resume from cursor, bounded by --limit) ---
     # Before history is complete this fills in older models (backfill). After
@@ -791,17 +842,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     # counters (metrics sweep). The pass always runs unless --no-backfill.
     resume_cursor = backfill.get("cursor")
     complete = bool(backfill.get("complete", False))
-    now = datetime.now(timezone.utc)
     run_limit = compute_run_limit(args.limit, args.limit_per_hour, args.max_limit,
                                   backfill.get("last_run_at"), now)
     if args.limit_per_hour > 0:
         LOG.info("Run sizing: last run at %s -> pass limit %d (min %d, max %d, %d/h).",
                  backfill.get("last_run_at") or "unknown", run_limit,
                  args.limit, args.max_limit, args.limit_per_hour)
-    sweep_models: List[Dict[str, Any]] = []
     if not args.no_backfill:
-        sweep_models, resume_cursor, exhausted = backfill_or_sweep_pass(
-            resume_cursor, run_limit, sweeping=complete
+        _, resume_cursor, exhausted = backfill_or_sweep_pass(
+            resume_cursor, run_limit, sweeping=complete, on_page=_merge_page
         )
         if exhausted:
             # Reached the oldest model. Mark backfill complete (idempotent) and
@@ -809,16 +858,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             # a fresh metrics-sweep cycle.
             complete = True
             resume_cursor = None
-
-    # --- Merge into state (stamp all refreshed records with the run timestamp) ---
-    run_ts = _iso_z(now)
-    merged = 0
-    for model in [*new_models, *sweep_models]:
-        record = model_to_record(model, captured_at=run_ts)
-        if not record["id"]:
-            continue
-        state[record["id"]] = record
-        merged += 1
 
     LOG.info("Merged %d record(s). Total state size: %d.", merged, len(state))
     write_local_state(state, args.output)
